@@ -1,6 +1,6 @@
 {
   "name": "Personal Extensions",
-  "version": "1.12.1",
+  "version": "1.12.2",
   "scrapers": [
     {
       "id": "idsub",
@@ -184,8 +184,8 @@
     {
       "id": "cineby",
       "name": "Cineby",
-      "description": "Film & series dari backend Wings (api.wecollege.net) — payload terenkripsi didekripsi lokal, pencocokan TMDB id persis, sampai 2160p, sub en bawaan + id/en via FirKaizen.",
-      "version": "1.0.0",
+      "description": "Film & series dari backend Wings (api.wecollege.net) — payload terenkripsi didekripsi lokal, sampai 2160p, sub en bawaan + id/en via FirKaizen. PERHATIAN: backend ini mencocokkan berdasarkan kata kunci judul, BUKAN TMDB id — untuk judul yang dipakai banyak film berbeda (mis. Paradise Lost), sumber yang dikembalikan bisa tercampur film lain (pernah: film Amerika & film berbahasa Rusia); verifikasi isi video sebelum menonton.",
+      "version": "1.0.1",
       "author": "alvin",
       "filename": "providers/cineby.js",
       "supportedTypes": [
