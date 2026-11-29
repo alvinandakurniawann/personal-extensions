@@ -246,32 +246,40 @@ function findCastleId(secKey, info) {
         if (info.year) keywords.push(info.originalTitle + " " + info.year);
         keywords.push(info.originalTitle);
     }
-    var firstRow = null;
+    // ATURAN PENCOCOKAN (diperketat 29 Nov 2026 — Castle sempat menayangkan film SALAH):
+    // API pencarian Castle itu fuzzy berbasis kata kunci dan baris hasilnya TIDAK membawa
+    // tahun rilis, jadi pencocokan longgar menipu. Contoh nyata: cari "Paradise Lost 2026"
+    // mengembalikan baris "Paradise" (film lain!) dan aturan partial lama menerimanya,
+    // sehingga video yang diputar adalah film "Paradise", bukan "Paradise Lost".
+    // Yang diterima sekarang HANYA:
+    //   (a) judul persis sama setelah normalisasi, atau
+    //   (b) judul kandidat = judul yang dicari + kelanjutan ("F1" -> "F1 The Movie").
+    // Arah sebaliknya DITOLAK: kandidat yang merupakan potongan judul yang dicari
+    // ("Paradise" untuk target "Paradise Lost") bukan kecocokan.
+    // Bila tidak ada kandidat yang lolos, kembalikan null (tanpa stream) — lebih jujur
+    // daripada menayangkan film yang salah. Fallback baris pertama (rows[0]) DIHAPUS.
     var chain = Promise.resolve(null);
     keywords.forEach(function (kw) {
         chain = chain.then(function (found) {
             if (found) return found;
             return searchCastle(secKey, kw).then(function (rows) {
                 if (!rows.length) return null;
-                if (!firstRow) firstRow = rows[0];
                 var target = normTitle(kw.replace(/ \d{4}$/, ""));
-                var exact = null, partial = null;
+                var hit = null;
                 rows.forEach(function (row) {
+                    if (hit) return;
                     var cand = normTitle(row.title || row.name);
-                    if (!cand) return;
-                    if (!exact && cand === target) exact = row;
-                    else if (!partial && target && (cand.indexOf(target) >= 0 || target.indexOf(cand) >= 0)) partial = row;
+                    if (!cand || !target) return;
+                    if (cand === target) hit = row;
+                    else if (cand.indexOf(target + " ") === 0) hit = row;
                 });
-                var hit = exact || partial;
                 if (hit && (hit.id || hit.redirectId || hit.redirectIdStr)) return String(hit.id || hit.redirectId || hit.redirectIdStr);
                 return null;
             });
         });
     });
     return chain.then(function (found) {
-        if (found) return found;
-        if (firstRow && (firstRow.id || firstRow.redirectId || firstRow.redirectIdStr)) return String(firstRow.id || firstRow.redirectId || firstRow.redirectIdStr);
-        return null;
+        return found || null;
     });
 }
 

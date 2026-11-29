@@ -1,6 +1,6 @@
 {
   "name": "Personal Extensions",
-  "version": "1.12.0",
+  "version": "1.12.1",
   "scrapers": [
     {
       "id": "idsub",
@@ -164,8 +164,8 @@
     {
       "id": "castle",
       "name": "Castle",
-      "description": "Film & series dari backend aplikasi Castle (api.hlowb.com) — API terenkripsi AES didekripsi lokal, pencocokan judul+tahun terverifikasi TMDB, sub en bawaan + id/en via FirKaizen.",
-      "version": "1.0.0",
+      "description": "Film & series dari backend aplikasi Castle (api.hlowb.com) — pencocokan judul DIPERKETAT (hanya judul persis atau judul+kelanjutan; tanpa stream lebih baik daripada film salah), sampai 720p, sub en bawaan + id/en via FirKaizen.",
+      "version": "1.0.1",
       "author": "alvin",
       "filename": "providers/castle.js",
       "supportedTypes": [
