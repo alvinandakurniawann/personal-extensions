@@ -31,7 +31,12 @@ function slugify(title, year) {
         .replace(/[^a-z0-9\s-]/g, "")
         .trim()
         .replace(/\s+/g, "-");
+    if (!s) return ""; // judul non-Latin (mis. 실낙원) -> jangan panggil API dengan slug "-2026"
     return year ? s + "-" + year : s;
+}
+
+function norm(s) {
+    return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
 }
 
 function streamApiUrl(kind, slug, seasonNum, episodeNum) {
@@ -68,14 +73,20 @@ function searchSource(query, kind, year) {
         var results = (json && json.data) || [];
         var typed = results.filter(function (r) { return r.type === wantType; });
         var pool = typed.length ? typed : results;
-        if (!pool.length) return null;
+        // HANYA terima judul yang SAMA PERSIS (title / originalTitle).
+        // Dulu: ambil hasil pertama di tahun yang sama -> salah film:
+        // "Kijsada Paradise" (Thailand, 2026) ketukar dengan "Paradise Lost"
+        // (Korea, 2026) karena sama-sama 2026. Tanpa kecocokan judul -> null.
+        var q = norm(query);
+        var exact = pool.filter(function (r) {
+            return norm(r.title) === q || norm(r.originalTitle) === q;
+        });
+        if (!exact.length) return null;
         if (year) {
-            var byYear = pool.filter(function (r) { return String(r.year) === String(year); });
+            var byYear = exact.filter(function (r) { return String(r.year) === String(year); });
             if (byYear.length) return byYear[0].slug;
-            var bySlug = pool.filter(function (r) { return r.slug && r.slug.endsWith("-" + year); });
-            if (bySlug.length) return bySlug[0].slug;
         }
-        return pool[0].slug;
+        return exact[0].slug;
     }).catch(function () { return null; });
 }
 
