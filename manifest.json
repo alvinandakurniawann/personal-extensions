@@ -1,12 +1,12 @@
 {
   "name": "Personal Extensions",
-  "version": "1.12.2",
+  "version": "1.12.3",
   "scrapers": [
     {
       "id": "idsub",
       "name": "IDSub",
       "description": "Film & series subtitle Indonesia",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "personal",
       "supportedTypes": [
         "movie",
