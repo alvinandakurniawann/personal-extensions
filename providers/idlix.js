@@ -1,11 +1,19 @@
 // IDLIX provider for Nuvio (personal use)
-// Situs OTT Indonesia (domain aktif: z2.idlixku.com, via idlixian.com).
-// Alur: TMDB -> slug -> halaman judul DooPlay -> nonce/time ->
+// Situs OTT Indonesia (domain aktif per 12 Des 2026: z3.idlixku.com —
+// idlixian.com 301 ke z3, dan link hasil pencarian nakal/IDSub juga menunjuk
+// z3; z2 adalah mirror lama). CATATAN: dari VM ini semua domain idlixku
+// kena blokir Cloudflare 403 "Attention Required" di semua path/header,
+// jadi alur di bawah tidak bisa diverifikasi live dari sini; perbaikan ini
+// (domain z3 + resolusi slug via pencarian + verifikasi judul halaman)
+// ditujukan agar provider bekerja dari IP residensial HP bila Cloudflare
+// meloloskan fetch Nuvio di sana.
+// Alur: TMDB -> slug tebakan (fallback: pencarian WP ?s=) -> halaman judul
+// DooPlay -> verifikasi judul halaman cocok dengan TMDB -> nonce/time ->
 // POST admin-ajax (doo_player_ajax) per server -> embed_url terenkripsi
 // (CryptoJS/OpenSSL) -> dekripsi AES-256-CBC (kunci dari createIdlixKey +
 // EVP_BytesToKey/MD5, semua pure-JS, terverifikasi lawan OpenSSL) ->
 // resolve host: Jeniusplay (API getVideo) / FileLions-family (unpack).
-const BASE_URLS = ["https://z2.idlixku.com", "https://idlixian.com"];
+const BASE_URLS = ["https://z3.idlixku.com", "https://idlixian.com", "https://z2.idlixku.com"];
 const TMDB_API_KEY = "b030404650f279792a8d3287232358e3";
 const UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
 
@@ -232,8 +240,8 @@ function unpackPacked(html) {
     for (var i = 0; i < count; i++) { var tok = base(i); sym[tok] = (i < words.length && words[i]) ? words[i] : tok; }
     return payload.replace(/\b[0-9a-zA-Z]+\b/g, function (w) { return sym[w] || w; });
 }
-function resolvePackedHost(embedUrl) {
-    return withTimeout(fetch(embedUrl, { headers: { "User-Agent": UA, "Referer": "https://z2.idlixku.com/" } }).then(function (r) { return r.text(); })).then(function (html) {
+function resolvePackedHost(embedUrl, refererPage) {
+    return withTimeout(fetch(embedUrl, { headers: { "User-Agent": UA, "Referer": refererPage || BASE_URLS[0] + "/" } }).then(function (r) { return r.text(); })).then(function (html) {
         var un = unpackPacked(html);
         if (!un) return null;
         var lm = un.match(/var links=\{([^}]+)\}/);
@@ -268,22 +276,102 @@ function hostLabel(url) {
     return h.split(".")[0];
 }
 
+// ---------- verifikasi judul halaman (anti salah film) ----------
+function normWords(s) {
+    return String(s || "")
+        .replace(/&(#\d+|[a-z]+);/gi, " ")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter(function (w) { return w.length > 0; });
+}
+function pageTitleMatches(html, title, originalTitle, year) {
+    var m = html.match(/property=["']og:title["']\s+content=["']([^"']+)["']/i)
+        || html.match(/content=["']([^"']+)["']\s+property=["']og:title["']/i)
+        || html.match(/<title>([^<]+)<\/title>/i);
+    if (!m) return false;
+    var pageWords = normWords(m[1]);
+    if (!pageWords.length) return false;
+    var targets = [title, originalTitle];
+    var titleOk = false;
+    for (var i = 0; i < targets.length; i++) {
+        var words = normWords(targets[i]);
+        if (!words.length) continue;
+        var all = words.every(function (w) { return pageWords.indexOf(w) !== -1; });
+        if (all) { titleOk = true; break; }
+    }
+    if (!titleOk) return false;
+    if (year) {
+        var years = m[1].match(/\b(19|20)\d{2}\b/g) || [];
+        if (years.length && years.indexOf(String(year)) === -1) return false;
+    }
+    return true;
+}
+
+// Kandidat URL halaman dari pencarian WordPress (?s=). Slug situs sering
+// beda dari tebakan slugify(judul TMDB), mis. F1 -> f1-the-movie-2025.
+function searchCandidates(base, title, year, kind, seasonNum, episodeNum) {
+    var url = base + "/?s=" + encodeURIComponent(title);
+    return withTimeout(fetch(url, { headers: { "User-Agent": UA } }).then(function (r) { return r.text(); }), 15000)
+        .then(function (html) {
+            var seen = {}, out = [];
+            var re = /href=["']([^"']*\/(?:movie|tvshows|episode)\/[^"'#?]+)["']/gi, m;
+            while ((m = re.exec(html)) !== null) {
+                var href = m[1];
+                if (href.indexOf("//") === 0) href = "https:" + href;
+                if (href.charAt(0) === "/") href = base + href;
+                if (href.indexOf(base) !== 0) continue;
+                href = href.replace(/\/+$/, "");
+                if (seen[href]) continue;
+                seen[href] = true;
+                out.push(href);
+            }
+            var titleWords = normWords(title);
+            function score(href) {
+                var slug = href.split("/").pop();
+                var slugWords = normWords(slug.replace(/-/g, " "));
+                var s = 0;
+                titleWords.forEach(function (w) { if (slugWords.indexOf(w) !== -1) s += 2; });
+                if (year && slugWords.indexOf(String(year)) !== -1) s += 3;
+                if (kind === "movie" && href.indexOf("/movie/") !== -1) s += 1;
+                if (kind === "tv" && href.indexOf("/episode/") !== -1) s += 1;
+                return s;
+            }
+            out.sort(function (a, b) { return score(b) - score(a); });
+            var pages = [];
+            out.slice(0, 6).forEach(function (href) {
+                if (kind === "tv" && href.indexOf("/tvshows/") !== -1) {
+                    var seriesSlug = href.split("/").pop();
+                    pages.push(base + "/episode/" + seriesSlug + "-season-" + (seasonNum || 1) + "-episode-" + (episodeNum || 1));
+                } else if (kind === "movie" && href.indexOf("/movie/") !== -1) {
+                    pages.push(href);
+                } else if (kind === "tv" && href.indexOf("/episode/") !== -1) {
+                    pages.push(href);
+                }
+            });
+            return pages.slice(0, 3);
+        })
+        .catch(function () { return []; });
+}
+
 function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
     var kind = mediaType === "movie" ? "movie" : "tv";
     return withTimeout(fetch("https://api.themoviedb.org/3/" + kind + "/" + tmdbId + "?api_key=" + TMDB_API_KEY, { headers: { "User-Agent": UA } }).then(function (r) { return r.json(); }))
         .then(function (tm) {
             var title = tm.title || tm.name || "";
+            var originalTitle = tm.original_title || tm.original_name || "";
             var year = (tm.release_date || tm.first_air_date || "").substring(0, 4);
             if (!title) return [];
             var slug = slugify(title);
             var path = kind === "movie" ? "/movie/" + slug + (year ? "-" + year : "") : "/episode/" + slug + "-season-" + (seasonNum || 1) + "-episode-" + (episodeNum || 1);
             var label = title + (kind === "tv" ? " S" + (seasonNum || 1) + "E" + (episodeNum || 1) : (year ? " (" + year + ")" : ""));
 
-            function tryBase(base) {
-                var pageUrl = base + path;
+            function tryPage(pageUrl) {
                 return withTimeout(fetch(pageUrl, { headers: { "User-Agent": UA } }).then(function (r) {
                     return r.text().then(function (t) { return { html: t, finalUrl: r.url || pageUrl }; });
-                })).then(function (pg) {
+                }), 15000).then(function (pg) {
+                    if (!pageTitleMatches(pg.html, title, originalTitle, kind === "movie" ? year : "")) return null;
                     var nonceM = pg.html.match(/window\.idlixNonce=['"]([a-f0-9]+)['"]/);
                     var timeM = pg.html.match(/window\.idlixTime=(\d+)/);
                     if (!nonceM || !timeM) return null;
@@ -299,7 +387,7 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
                         if (post && nume && type) opts.push({ post: post, nume: nume, type: type });
                     }
                     if (!opts.length) return null;
-                    var origin = (pg.finalUrl.match(/^https?:\/\/[^/]+/) || [base])[0];
+                    var origin = (pg.finalUrl.match(/^https?:\/\/[^/]+/) || [BASE_URLS[0]])[0];
                     var jobs = opts.slice(0, 6).map(function (o) {
                         var form = "action=doo_player_ajax&post=" + o.post + "&nume=" + o.nume + "&type=" + o.type + "&_n=" + nonceM[1] + "&_p=" + o.post + "&_t=" + timeM[1];
                         return withTimeout(fetch(origin + "/wp-admin/admin-ajax.php", {
@@ -316,15 +404,32 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
                                 });
                             }
                             if (/\/(v|e)\/[A-Za-z0-9]+/.test(embedUrl)) {
-                                return resolvePackedHost(embedUrl).then(function (m3u8) {
+                                return resolvePackedHost(embedUrl, pg.finalUrl).then(function (m3u8) {
                                     return m3u8 ? { name: "IDLIX - " + hostLabel(embedUrl), title: label, url: m3u8, quality: "Unknown", size: "Unknown", headers: { "User-Agent": UA, "Referer": embedUrl }, provider: "idlix" } : null;
                                 });
                             }
                             return null;
                         }).catch(function () { return null; });
                     });
-                    return Promise.all(jobs).then(function (rs) { return rs.filter(function (x) { return !!x; }); });
+                    return Promise.all(jobs).then(function (rs) {
+                        var ok = rs.filter(function (x) { return !!x; });
+                        return ok.length ? ok : null;
+                    });
                 }).catch(function () { return null; });
+            }
+
+            function tryBase(base) {
+                return tryPage(base + path).then(function (found) {
+                    if (found) return found;
+                    return searchCandidates(base, title, year, kind, seasonNum, episodeNum).then(function (pages) {
+                        var chain = Promise.resolve(null);
+                        pages.forEach(function (p) {
+                            if (p === base + path) return;
+                            chain = chain.then(function (f) { return f || tryPage(p); });
+                        });
+                        return chain;
+                    });
+                });
             }
 
             var chain = Promise.resolve(null);

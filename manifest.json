@@ -1,6 +1,6 @@
 {
   "name": "Personal Extensions",
-  "version": "1.12.4",
+  "version": "1.12.5",
   "scrapers": [
     {
       "id": "idsub",
@@ -26,7 +26,7 @@
       "id": "dramaasia",
       "name": "DramaAsia",
       "description": "Drama Korea/China/dll subtitle Indonesia",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "personal",
       "supportedTypes": [
         "movie",
@@ -46,7 +46,7 @@
       "id": "idlix",
       "name": "IDLIX",
       "description": "Film & series subtitle Indonesia (OTT Indo)",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "personal",
       "supportedTypes": [
         "movie",
@@ -66,7 +66,7 @@
       "id": "nunadrama",
       "name": "Nunadrama",
       "description": "Drama Asia subtitle Indonesia",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "personal",
       "supportedTypes": [
         "movie",
@@ -106,7 +106,7 @@
       "id": "lk21",
       "name": "LK21",
       "description": "Film sub Indo dari LK21 (API lk21.mobile) — pencocokan terverifikasi IMDb ID, server P2P via videonode/playcdn. Khusus film.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "alvin",
       "supportedTypes": [
         "movie"

@@ -3,10 +3,23 @@
 //   GET /api/v1/movies/?search=<q>            -> kandidat (slug, title, year)
 //   GET /api/v1/movies/<slug>                 -> detail + imdb_id + streaming_servers[]
 // Pencocokan judul diverifikasi pakai imdb_id dari TMDB — bukan tebak judul.
-// Server "P2P" (videonode.de) diurai:
-//   POST videonode.de/api.php {host=p2p, id=<token>} -> {embedUrl: playcdn.de/<token2>}
-//   GET  playcdn.de/verify/<token2>                  -> {fileUrl: playlist .m3u8}
-// Server lain (TURBO VIP mati menurut LK21 sendiri, CAST, HYDRAX) belum didukung.
+// Server yang diurai:
+//   "P2P 2" (t21-player, TERBAIK — playlist HLS langsung dari lk21.mobile):
+//     embed_url /api/v1/stream/t21-player?slug=<slug>
+//     -> GET /stream/t21-hls?slug=<slug> (wajib Referer lk21.mobile, tanpa itu 403)
+//     -> playlist m3u8 asli (segmen relatif /stream/t21-seg?url=...).
+//     Diverifikasi 12 Des 2026: Zootopia 2 & Now You See Me 3 -> 200, webrip 1080.
+//   "P2P" (videonode.de): POST videonode.de/api.php {host=p2p, id=<token>}
+//     -> {embedUrl: playcdn.de/<token2>} -> GET playcdn.de/verify/<token2>
+//     -> {fileUrl: playlist .m3u8}. SEJAK ~Des 2026 videonode.de menjawab
+//     403 "Your request was blocked." ke semua path (api.php, iframe, root)
+//     dari IP datacenter, header apa pun — rantai ini dipertahankan siapa
+//     tahu IP residensial HP masih lolos, tapi jangan diandalkan.
+// Server lain belum didukung: CAST & HYDRAX 1 juga di videonode.de (ikut
+// terblokir), TURBO VIP mati menurut LK21 sendiri, "P2P 3"
+// (live.playerp2p.online / pm21.p2pplay.pro, API /api/public/resolve?file1=)
+// file-nya 404 "not found" untuk semua judul yang dites 12 Des 2026,
+// GDFRAME/HYDRAX 2/IDLIX belum diurai.
 
 const TMDB_API_KEY = "b030404650f279792a8d3287232358e3";
 const TMDB_BASE = "https://api.themoviedb.org/3";
@@ -115,13 +128,46 @@ function resolveP2pServer(server) {
     return chain;
 }
 
+function resolveT21Server(server, info) {
+    // "P2P 2": embed_url relatif /api/v1/stream/t21-player?slug=<slug>.
+    // Playlist HLS-nya /stream/t21-hls?slug=<slug> di host yang sama.
+    // Fetch dulu untuk verifikasi playlist asli (slug tanpa sumber t21
+    // menjawab 502 HTML) — jangan kembalikan URL yang belum terbukti.
+    var m = String(server.embed_url || "").match(/[?&]slug=([^&#]+)/);
+    if (!m) return Promise.resolve(null);
+    var slug = decodeURIComponent(m[1]);
+    var playlistUrl = API_BASE + "/stream/t21-hls?slug=" + encodeURIComponent(slug);
+    return fetchText(playlistUrl, { headers: { "Referer": API_BASE + "/" } }, 20000).then(function (t) {
+        if (!t || t.indexOf("#EXTM3U") !== 0 || t.indexOf("#EXTINF") < 0) return null;
+        var qM = t.match(/webrip-(\d{3,4})/i) || t.match(/[-_](\d{3,4})[-_]/);
+        var quality = qM ? qM[1] + "p" : "Auto";
+        return {
+            name: "LK21 - " + server.name + " " + quality,
+            title: info.title + (info.year ? " (" + info.year + ")" : ""),
+            url: playlistUrl,
+            quality: quality,
+            size: "Unknown",
+            headers: { "User-Agent": UA, "Referer": API_BASE + "/" },
+            provider: "lk21"
+        };
+    }).catch(function () { return null; });
+}
+
 function detailToStreams(detail, info) {
-    var servers = ((detail && detail.streaming_servers) || []).filter(function (s) {
+    var all = (detail && detail.streaming_servers) || [];
+    var jobs = [];
+    // P2P 2 (t21) duluan: satu-satunya rantai yang terverifikasi jalan.
+    all.filter(function (s) {
+        return s && String(s.embed_url || "").indexOf("t21-player") >= 0;
+    }).slice(0, 2).forEach(function (s) {
+        jobs.push(resolveT21Server(s, info));
+    });
+    var servers = all.filter(function (s) {
         return s && /^P2P/i.test(s.name || "") && (s.embed_url || s.p2p_embed_url) &&
             String(s.embed_url || s.p2p_embed_url).indexOf("videonode") >= 0;
     }).slice(0, 3);
-    var jobs = servers.map(function (s) {
-        return resolveP2pServer(s).then(function (r) {
+    servers.forEach(function (s) {
+        jobs.push(resolveP2pServer(s).then(function (r) {
             if (!r) return null;
             var hM = r.fileUrl.match(/\/(\d{3,4})\.m3u8/);
             var quality = hM ? hM[1] + "p" : "Unknown";
@@ -134,7 +180,7 @@ function detailToStreams(detail, info) {
                 headers: { "User-Agent": UA, "Referer": "https://playcdn.de/" },
                 provider: "lk21"
             };
-        });
+        }));
     });
     return Promise.all(jobs).then(function (arr) {
         var seen = {}, out = [];

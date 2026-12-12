@@ -1,13 +1,25 @@
 // DramaAsia provider for Nuvio (personal use)
 // Drama Korea/China/dll subtitle Indonesia dari situs sumber berbasis
-// WordPress (v2.oppadrama.cc). Cara kerja:
+// WordPress. Cara kerja:
 // TMDB id -> judul (TMDB) -> tebak slug halaman series/film di situs sumber
 // -> buka halaman episode/film -> ambil daftar server (dropdown mirror,
 // base64) -> resolve server Vidara via API-nya -> m3u8.
 // Server lain (Origin, FileLions) belum didukung di versi ini.
 // Subtitle umumnya hardsub (menyatu di video).
+//
+// Catatan domain (dicek 12 Des 2026): v2.oppadrama.cc sudah mati —
+// Cloudflare 301-redirect ke IP origin telanjang yang hanya menyajikan
+// halaman bot-check JS "Verifying your browser..."; www.oppadrama.cc
+// menampilkan "Sorry, the website has been stopped". Domain hidupnya
+// sekarang oppadrama.io (struktur URL sama: /<slug>-episode-<n>/,
+// hub /series/<slug>/). TAPI mirror di domain baru saat ini hanya
+// Origin (embedorigin.cc, di belakang ad-gate) dan Hydrax
+// (abyssplayer, JS terobfuscasi); label "Vidara" pun menunjuk ke
+// embedorigin.cc yang sama. Jadi provider ini mengembalikan [] sampai
+// situsnya menyediakan lagi host yang bisa di-resolve (Vidara/FileLions).
+// Katalog oppadrama.io juga hanya berisi drama ongoing/terbaru.
 
-const BASE_URL = "https://v2.oppadrama.cc";
+const BASE_URL = "https://oppadrama.io";
 const VIDARA_BASE = "https://vidara.to";
 const TMDB_API_KEY = "b030404650f279792a8d3287232358e3"; // public read-only key, sama seperti provider komunitas lain
 
@@ -156,11 +168,15 @@ function qualityFromPlaylist(url) {
 }
 
 function findEpisodeUrl(html, baseSlug, seasonNum, episodeNum) {
-    // Kumpulkan link episode dari halaman hub series
+    // Kumpulkan link episode dari halaman hub series (domain apa pun/relatif)
     var links = [];
-    var re = new RegExp('href="(https://v2\\.oppadrama\\.cc/' + baseSlug + '[^"]*)"', "g");
+    var re = new RegExp('href="((?:https?://[^"/]+)?/' + baseSlug + '[^"]*)"', "g");
     var m;
-    while ((m = re.exec(html)) !== null) links.push(m[1]);
+    while ((m = re.exec(html)) !== null) {
+        var u = m[1];
+        if (u.charAt(0) === "/") u = BASE_URL + u;
+        links.push(u);
+    }
     var want;
     if (seasonNum === 0) {
         want = new RegExp("-special-episode-" + episodeNum + "(/|-|$)");
@@ -173,9 +189,28 @@ function findEpisodeUrl(html, baseSlug, seasonNum, episodeNum) {
     return any.length ? any[0] : null;
 }
 
-function tryWatchPage(url) {
+function normTitle(s) {
+    return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+}
+
+// Keamanan judul persis: <title> halaman tonton harus memuat judul TMDB
+// (atau judul aslinya). Tebakan slug bisa menabrak judul lain; lebih baik
+// kosong daripada salah film.
+function pageTitleMatches(html, expectTitles) {
+    var m = html.match(/<title>([^<]*)<\/title>/i);
+    if (!m) return false;
+    var pageTitle = normTitle(m[1]);
+    return (expectTitles || []).some(function (t) {
+        var nt = normTitle(t);
+        return nt.length >= 3 && pageTitle.indexOf(nt) !== -1;
+    });
+}
+
+function tryWatchPage(url, expectTitles) {
     return fetchText(url).then(function (html) {
-        return isWatchPage(html) ? html : null;
+        if (!isWatchPage(html)) return null;
+        if (expectTitles && expectTitles.length && !pageTitleMatches(html, expectTitles)) return null;
+        return html;
     }).catch(function () { return null; });
 }
 
@@ -235,6 +270,7 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
                 if (s && slugs.indexOf(s) === -1) slugs.push(s);
             });
             var label = title + (kind === "tv" ? " S" + (seasonNum || 1) + "E" + (episodeNum || 1) : (year ? " (" + year + ")" : ""));
+            var expectTitles = [title, original].filter(function (t) { return !!t; });
 
             function attemptMovie(slug) {
                 var candidates = [];
@@ -243,7 +279,7 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
                 candidates.push(BASE_URL + "/" + slug + "/");
                 var chain = Promise.resolve(null);
                 candidates.forEach(function (u) {
-                    chain = chain.then(function (html) { return html || tryWatchPage(u); });
+                    chain = chain.then(function (html) { return html || tryWatchPage(u, expectTitles); });
                 });
                 return chain.then(function (html) {
                     return html ? resolveFromWatchHtml(html, label) : [];
@@ -259,20 +295,20 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
                 direct.push(BASE_URL + "/" + slug + "-episode-" + e + "/");
                 var chain = Promise.resolve(null);
                 direct.forEach(function (u) {
-                    chain = chain.then(function (html) { return html || tryWatchPage(u); });
+                    chain = chain.then(function (html) { return html || tryWatchPage(u, expectTitles); });
                 });
                 return chain.then(function (html) {
                     if (html) return resolveFromWatchHtml(html, label);
                     // Lewat halaman hub series
-                    var hubs = [BASE_URL + "/" + slug + "/"];
-                    if (s > 1) hubs.unshift(BASE_URL + "/" + slug + "-season-" + s + "/");
+                    var hubs = [BASE_URL + "/series/" + slug + "/", BASE_URL + "/" + slug + "/"];
+                    if (s > 1) hubs.unshift(BASE_URL + "/series/" + slug + "-season-" + s + "/");
                     var hchain = Promise.resolve(null);
                     hubs.forEach(function (u) {
                         hchain = hchain.then(function (found) {
                             if (found) return found;
                             return fetchText(u).then(function (hubHtml) {
                                 var epUrl = findEpisodeUrl(hubHtml, slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), s, e);
-                                return epUrl ? tryWatchPage(epUrl) : null;
+                                return epUrl ? tryWatchPage(epUrl, expectTitles) : null;
                             }).catch(function () { return null; });
                         });
                     });
