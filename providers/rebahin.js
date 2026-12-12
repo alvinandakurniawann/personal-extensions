@@ -1,10 +1,15 @@
 // Rebahin provider untuk Nuvio
 // Sumber: rebahin (jaringan CSN — situs streaming sub Indo).
-// Halaman judul /<slug>-<tahun> memuat tombol putar berisi data-token;
-// token ditukar lewat API situs sendiri:
-//   GET /api/stream/source?token=<token> -> { sources: [{name, url}] }
+// Alur (terverifikasi dari /js/main.js + /js/player.js situs, 12 Des 2026):
+//   GET /api/movies/search?q=<judul>&page=1 -> hasil TMDB (id, _url halaman)
+//   GET <_url>                              -> tombol putar berisi data-token
+//   GET /api/stream/source?token=<token>    -> { sources: [{name, url}] }
 // URL sumber sudah berupa playlist HLS langsung (mayoritas e2e.majorplay.net).
-// Catatan: tidak semua judul tersedia (sebagian halaman "belum tersedia").
+// Pencocokan utama pakai id TMDB persis dari API pencarian (bukan tebak judul);
+// tebakan slug hanya cadangan dan wajib lolos cek judul halaman.
+// Catatan: tidak semua judul tersedia (sebagian halaman "belum tersedia",
+// tanpa data-token). Per 12 Des 2026 resolver /api/stream/source di hulu
+// sedang error (502 setelah ~20 dtk) walau halaman + token normal.
 
 const TMDB_API_KEY = "b030404650f279792a8d3287232358e3";
 const TMDB_BASE = "https://api.themoviedb.org/3";
@@ -46,6 +51,10 @@ function slugify(title) {
         .replace(/[''ʼ]/g, "")
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "");
+}
+
+function normTitle(s) {
+    return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 function tmdbDetails(tmdbId, mediaType) {
@@ -115,10 +124,16 @@ function sourcesToStreams(base, pageUrl, sources, fallbackTitle) {
 }
 
 function resolveToken(base, pageUrl, token) {
+    // Satu percobaan saja, timeout 18 dtk: resolver hulu yang sehat menjawab
+    // dalam hitungan detik, sedangkan yang macet digantung Cloudflare sampai
+    // 502 di ~20 dtk — retry hanya menggandakan waktu tunggu tanpa hasil.
     var url = base + "/api/stream/source?token=" + encodeURIComponent(token);
-    return fetchJson(url, { "Referer": pageUrl }, 15000).then(function (j) {
-        return (j && j.sources) || [];
-    }).then(function (streams) { return attachFirkaizen(streams, tmdbId, mediaType, seasonNum, episodeNum); }).catch(function () { return []; });
+    return fetchTextOnce(url, { "Referer": pageUrl }, 18000)
+        .then(function (t) {
+            var j = JSON.parse(t);
+            return (j && j.sources) || [];
+        })
+        .catch(function () { return []; });
 }
 
 function findMovieToken(html) {
@@ -152,33 +167,82 @@ function findEpisodeToken(html, seasonNum, episodeNum) {
     return null;
 }
 
-function tryBase(base, info, mediaType, seasonNum, episodeNum) {
-    var titles = [info.title, info.originalTitle].filter(function (v, i, a) { return v && a.indexOf(v) === i; });
-    var slugs = [];
-    titles.forEach(function (t) {
-        if (info.year) slugs.push(slugify(t) + "-" + info.year);
-        slugs.push(slugify(t));
-    });
-    var chain = Promise.resolve(null);
-    slugs.forEach(function (slug) {
-        chain = chain.then(function (found) {
-            if (found) return found;
-            var pageUrl = base + "/" + slug;
-            return fetchText(pageUrl, null, 12000).then(function (html) {
-                if (/belum tersedia/i.test(html)) return null;
-                var token = mediaType === "tv" ? findEpisodeToken(html, seasonNum, episodeNum) : findMovieToken(html);
-                if (!token) return null;
-                return { pageUrl: pageUrl, token: token };
-            }).catch(function () { return null; });
+function searchPagePath(base, info, tmdbId, mediaType) {
+    // API pencarian situs mengembalikan data TMDB apa adanya (id + _url),
+    // jadi pencocokan bisa persis per id — tidak ada risiko salah film.
+    var q = encodeURIComponent(info.title || info.originalTitle);
+    var url = base + "/api/movies/search?q=" + q + "&page=1";
+    return fetchJson(url, { "Referer": base + "/" }, 10000).then(function (j) {
+        var rows = (j && j.results) || [];
+        for (var i = 0; i < rows.length; i++) {
+            var r = rows[i];
+            if (r && Number(r.id) === Number(tmdbId) && r._url &&
+                (!r.media_type || r.media_type === mediaType)) {
+                return r._url;
+            }
+        }
+        return null;
+    }).catch(function () { return null; });
+}
+
+function pageTitleMatches(html, info, mediaType) {
+    // Judul halaman berpola "Nonton <Judul> (<Tahun>) Sub Indo - ...".
+    // Dipakai hanya untuk jalur tebakan slug; jalur API pencarian sudah
+    // terverifikasi per id TMDB sehingga tidak perlu cek ini.
+    var m = html.match(/<title>\s*Nonton\s+(.+?)\s+Sub Indo/i);
+    if (!m) return false;
+    var raw = m[1].trim();
+    var yM = raw.match(/\((\d{4})\)\s*$/);
+    if (yM && info.year && yM[1] !== info.year) return false;
+    var t = raw.replace(/\s*\((?:19|20)\d{2}\)\s*$/, "").replace(/\s+season\s+\d+\s*$/i, "");
+    var nt = normTitle(t);
+    if (!nt) return false;
+    if (nt === normTitle(info.title) || nt === normTitle(info.originalTitle)) return true;
+    if (mediaType === "tv") {
+        var a = normTitle(info.title), b = normTitle(info.originalTitle);
+        if ((a && nt.indexOf(a) === 0) || (b && nt.indexOf(b) === 0)) return true;
+    }
+    return false;
+}
+
+function tryBase(base, info, tmdbId, mediaType, seasonNum, episodeNum) {
+    return searchPagePath(base, info, tmdbId, mediaType).then(function (foundPath) {
+        var candidates = [];
+        var seen = {};
+        function addCandidate(path, verified) {
+            if (!path || seen[path]) return;
+            seen[path] = true;
+            candidates.push({ path: path, verified: verified });
+        }
+        if (foundPath) addCandidate(foundPath, true);
+        var titles = [info.title, info.originalTitle].filter(function (v, i, a) { return v && a.indexOf(v) === i; });
+        titles.forEach(function (t) {
+            if (info.year) addCandidate("/" + slugify(t) + "-" + info.year, false);
+            addCandidate("/" + slugify(t), false);
         });
-    });
-    return chain.then(function (found) {
-        if (!found) return [];
-        return resolveToken(base, found.pageUrl, found.token).then(function (sources) {
-            if (!sources.length) return [];
-            var label = info.title + (info.year ? " (" + info.year + ")" : "");
-            if (mediaType === "tv") label += " S" + seasonNum + "E" + episodeNum;
-            return sourcesToStreams(base, found.pageUrl, sources, label);
+
+        var chain = Promise.resolve(null);
+        candidates.forEach(function (cand) {
+            chain = chain.then(function (found) {
+                if (found) return found;
+                var pageUrl = base + cand.path;
+                return fetchText(pageUrl, null, 12000).then(function (html) {
+                    if (/belum tersedia/i.test(html)) return null;
+                    if (!cand.verified && !pageTitleMatches(html, info, mediaType)) return null;
+                    var token = mediaType === "tv" ? findEpisodeToken(html, seasonNum, episodeNum) : findMovieToken(html);
+                    if (!token) return null;
+                    return { pageUrl: pageUrl, token: token };
+                }).catch(function () { return null; });
+            });
+        });
+        return chain.then(function (found) {
+            if (!found) return [];
+            return resolveToken(base, found.pageUrl, found.token).then(function (sources) {
+                if (!sources.length) return [];
+                var label = info.title + (info.year ? " (" + info.year + ")" : "");
+                if (mediaType === "tv") label += " S" + seasonNum + "E" + episodeNum;
+                return sourcesToStreams(base, found.pageUrl, sources, label);
+            });
         });
     });
 }
@@ -190,10 +254,12 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
         BASES.forEach(function (base) {
             chain = chain.then(function (streams) {
                 if (streams && streams.length) return streams;
-                return tryBase(base, info, mediaType, seasonNum || 1, episodeNum || 1).catch(function () { return []; });
+                return tryBase(base, info, tmdbId, mediaType, seasonNum || 1, episodeNum || 1).catch(function () { return []; });
             });
         });
         return chain;
+    }).then(function (streams) {
+        return attachFirkaizen(streams, tmdbId, mediaType, seasonNum || 1, episodeNum || 1);
     }).catch(function () { return []; });
 }
 

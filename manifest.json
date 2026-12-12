@@ -1,6 +1,6 @@
 {
   "name": "Personal Extensions",
-  "version": "1.12.3",
+  "version": "1.12.4",
   "scrapers": [
     {
       "id": "idsub",
@@ -86,7 +86,7 @@
       "id": "rebahin",
       "name": "Rebahin",
       "description": "Film & series sub Indo dari Rebahin (jaringan CSN) — API token situs sendiri, playlist HLS langsung (majorplay).",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "alvin",
       "supportedTypes": [
         "movie",
@@ -145,7 +145,7 @@
       "id": "vidapi",
       "name": "VidAPI",
       "description": "Film & series dari VidAPI (streamdata.vaplayer.ru) — 1 panggilan API per judul, pencocokan TMDB id, sub id+en bawaan API + FirKaizen.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "alvin",
       "filename": "providers/vidapi.js",
       "supportedTypes": [

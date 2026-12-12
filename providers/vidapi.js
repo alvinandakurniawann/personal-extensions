@@ -1,10 +1,20 @@
 // VidAPI provider untuk Nuvio
 // Sumber: VidAPI (streamdata.vaplayer.ru) — API data di balik zxcstream "Backup IV"
-// dan provider PlayIMDb di repo D3adlyRocket. Satu panggilan API per judul:
-//   GET api.php?tmdb=<id>&type=movie
-//   GET api.php?tmdb=<id>&type=tv&season=<s>&episode=<e>
-//   (wajib header Origin/Referer nextgencloudfabric.com)
-// Baliknya: stream m3u8 langsung + default_subs (sering ada Indonesia + Inggris).
+// dan provider PlayIMDb di repo D3adlyRocket.
+// Protokol BARU (terdeteksi 12 Des 2026): api.php kini hanya mengembalikan
+// metadata + "stream_urls_api_host" (host *.space yang berotasi per judul,
+// di belakang Cloudflare). stream_urls tidak lagi ada di respons pertama.
+// Langkah 2 (dugaan terkuat, BELUM terverifikasi dari VM karena host-nya
+// memblokir IP datacenter via Cloudflare dan player resminya memasang
+// captcha gate "suspicious" untuk IP ini):
+//   GET https://<stream_urls_api_host>/api.php?tmdb=<id>&type=movie
+//   (header Origin/Referer sama seperti langkah 1)
+//   -> respons berisi stream_urls[] seperti protokol lama.
+// Player resmi: vaplayer.ru/embed/movie/<tmdb> -> /embed/va_src.php?path=...
+//   -> stellarconductornexus.com/embed_player_va/movie/<tmdb>?va=<token>
+//   -> captcha gate (IP datacenter) -> player asli -> API stream_urls.
+// Dari IP residensial HP, Cloudflare/captcha kemungkinan tidak menghalangi;
+// provider ini mencoba langkah 2 dan gagal diam-diam (return []) bila diblokir.
 // Pencocokan murni TMDB id (API mengembalikan imdb_id yang cocok) — anti salah judul.
 // Subtitle id/en yang kosong dilengkapi dari API FirKaizen (helper di bawah).
 
@@ -50,32 +60,82 @@ function pickSubs(defaultSubs) {
     return out;
 }
 
-function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
-    var url = API_BASE + "?tmdb=" + tmdbId + "&type=" + (mediaType === "tv" ? "tv" : "movie");
-    if (mediaType === "tv") url += "&season=" + (seasonNum || 1) + "&episode=" + (episodeNum || 1);
-    var headers = { "Origin": PLAYER_ORIGIN, "Referer": PLAYER_ORIGIN + "/" };
-    return fetchJson(url, headers, 15000).then(function (j) {
-        var d = (j && j.data) || {};
-        var urls = d.stream_urls || [];
-        if (!urls.length) return [];
-        var qM = String(d.file_name || "").match(/(\d{3,4})p/);
-        var quality = qM ? qM[1] + "p" : "Auto";
-        var subs = pickSubs(j.default_subs);
-        var title = d.title || "";
-        var streams = urls.filter(function (u) { return typeof u === "string" && u.indexOf("http") === 0; }).map(function (u, i) {
-            var st = {
-                name: "VidAPI " + quality + (urls.length > 1 ? " (" + (i + 1) + ")" : ""),
-                title: title,
-                url: u,
-                quality: quality,
-                size: "Unknown",
-                headers: { "User-Agent": UA, "Referer": PLAYER_ORIGIN + "/" },
-                provider: "vidapi"
-            };
-            if (subs.length) st.subtitles = subs.slice();
-            return st;
+function normTitle(s) {
+    return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function buildStreams(urls, meta, subs) {
+    var qM = String(meta.file_name || "").match(/(\d{3,4})p/);
+    var quality = qM ? qM[1] + "p" : "Auto";
+    var title = meta.title || "";
+    return urls.filter(function (u) { return typeof u === "string" && u.indexOf("http") === 0; }).map(function (u, i) {
+        var st = {
+            name: "VidAPI " + quality + (urls.length > 1 ? " (" + (i + 1) + ")" : ""),
+            title: title,
+            url: u,
+            quality: quality,
+            size: "Unknown",
+            headers: { "User-Agent": UA, "Referer": PLAYER_ORIGIN + "/" },
+            provider: "vidapi"
+        };
+        if (subs.length) st.subtitles = subs.slice();
+        return st;
+    });
+}
+
+// Langkah 2 protokol baru: ambil stream_urls dari host berotasi.
+// Dicoba dengan dua Origin yang diterima API (nextgencloudfabric, lalu
+// host player resmi). Gagal (mis. diblokir Cloudflare) -> null.
+function fetchStreamUrls(host, query) {
+    var url = "https://" + host + "/api.php?" + query;
+    var origins = [PLAYER_ORIGIN, "https://stellarconductornexus.com"];
+    var chain = Promise.resolve(null);
+    origins.forEach(function (origin) {
+        chain = chain.then(function (found) {
+            if (found) return found;
+            return fetchTextOnce(url, { "Origin": origin, "Referer": origin + "/" }, 10000)
+                .then(function (t) {
+                    var j = JSON.parse(t);
+                    var d = (j && j.data) || {};
+                    var urls = d.stream_urls || (j && j.stream_urls) || [];
+                    if (!urls.length) return null;
+                    return { urls: urls, data: d, default_subs: (j && j.default_subs) || [] };
+                })
+                .catch(function () { return null; });
         });
-        return streams;
+    });
+    return chain;
+}
+
+function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
+    var query = "tmdb=" + tmdbId + "&type=" + (mediaType === "tv" ? "tv" : "movie");
+    if (mediaType === "tv") query += "&season=" + (seasonNum || 1) + "&episode=" + (episodeNum || 1);
+    var headers = { "Origin": PLAYER_ORIGIN, "Referer": PLAYER_ORIGIN + "/" };
+    return fetchJson(API_BASE + "?" + query, headers, 15000).then(function (j) {
+        var d = (j && j.data) || {};
+        if (!d.title && !d.imdb_id) return [];
+        var subs = pickSubs(j.default_subs);
+        // Protokol lama: stream_urls langsung di respons pertama.
+        if (d.stream_urls && d.stream_urls.length) {
+            return buildStreams(d.stream_urls, d, subs);
+        }
+        // Protokol baru: stream_urls ada di host terpisah.
+        var host = String(d.stream_urls_api_host || "").trim();
+        if (!host || !/^[a-z0-9.-]+$/i.test(host)) return [];
+        return fetchStreamUrls(host, query).then(function (r) {
+            if (!r) return [];
+            // Sanity check judul: bila respons langkah 2 membawa judul yang
+            // jelas berbeda dari metadata langkah 1, jangan percaya.
+            var t2 = normTitle(r.data.title);
+            var t1 = normTitle(d.title);
+            if (t1 && t2 && t1 !== t2 && t1.indexOf(t2) < 0 && t2.indexOf(t1) < 0) return [];
+            var allSubs = subs.length ? subs : pickSubs(r.default_subs);
+            var meta = {
+                title: d.title,
+                file_name: r.data.file_name || d.file_name
+            };
+            return buildStreams(r.urls, meta, allSubs);
+        });
     }).then(function (streams) { return attachFirkaizen(streams, tmdbId, mediaType, seasonNum, episodeNum); })
       .catch(function () { return []; });
 }
