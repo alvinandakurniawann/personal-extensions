@@ -3,7 +3,12 @@
 // Cara kerja: TMDB id -> judul/tahun (TMDB) -> tebak slug situs sumber
 // -> panggil API stream internalnya -> playlist HLS (m3u8) + subtitle .vtt.
 // Kalau tebakan slug meleset, fallback ke API pencarian situs sumber.
-// Semua request dikasih timeout biar tidak menggantung.
+// Semua request dikasih timeout biar tidak menggantung: stream 12 dtk,
+// pencarian/TMDB 8 dtk, slug sama tidak dicoba ulang, dan sekali API
+// stream timeout langsung berhenti (extractor hulu lagi sakit).
+// Catatan 17 Des 2026: situs + API pencarian sehat, tapi API stream
+// menggantung tanpa respons untuk slug valid (slug ngawur 404 cepat) —
+// extractor hulunya yang mati; provider menyala sendiri kalau pulih.
 
 const BASE_URL = "https://movie.nakal.id";
 const TMDB_API_KEY = "b030404650f279792a8d3287232358e3"; // public read-only key, sama seperti provider komunitas lain
@@ -69,7 +74,7 @@ function toStream(json, fallbackTitle) {
 function searchSource(query, kind, year) {
     var wantType = kind === "movie" ? "movie" : "series";
     var url = BASE_URL + "/api/search?q=" + encodeURIComponent(query);
-    return fetchJson(url, null, 10000).then(function (json) {
+    return fetchJson(url, null, 8000).then(function (json) {
         var results = (json && json.data) || [];
         var typed = results.filter(function (r) { return r.type === wantType; });
         var pool = typed.length ? typed : results;
@@ -90,44 +95,56 @@ function searchSource(query, kind, year) {
     }).catch(function () { return null; });
 }
 
-function tryStream(kind, slug, seasonNum, episodeNum, title) {
-    if (!slug) return Promise.resolve(null);
+// state: { tried: {slug:true}, extractorSick: bool }
+// - Slug yang sama tidak dicoba dua kali (dulu fallback pencarian bisa
+//   mengembalikan slug yang sama dengan tebakan -> hang-nya dobel, ~64 dtk).
+// - Kalau API stream timeout (extractor hulu menggantung, slug valid tapi
+//   tidak ada respons), percobaan stream berikutnya pasti ikut menggantung,
+//   jadi berhenti saja. Slug tidak valid gagal cepat (404 ~2 dtk), jalur
+//   pencarian tetap jalan untuk kasus itu.
+function tryStream(kind, slug, seasonNum, episodeNum, title, state) {
+    if (!slug || state.tried[slug] || state.extractorSick) return Promise.resolve(null);
+    state.tried[slug] = true;
     var url = streamApiUrl(kind, slug, seasonNum, episodeNum);
     console.log("[IDSub] stream API:", url);
-    return fetchJson(url, null, 30000)
+    return fetchJson(url, null, 12000)
         .then(function (json) { return toStream(json, title); })
-        .catch(function () { return null; });
+        .catch(function (e) {
+            if (e && e.name === "AbortError") state.extractorSick = true;
+            return null;
+        });
 }
 
 function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
     var kind = mediaType === "movie" ? "movie" : "tv";
     var tmdbUrl = "https://api.themoviedb.org/3/" + kind + "/" + tmdbId + "?api_key=" + TMDB_API_KEY;
+    var state = { tried: {}, extractorSick: false };
 
-    return fetchJson(tmdbUrl, { "User-Agent": UA }, 10000)
+    return fetchJson(tmdbUrl, { "User-Agent": UA }, 8000)
         .then(function (tm) {
             var title = tm.title || tm.name || "";
             var original = tm.original_title || tm.original_name || "";
             var year = (tm.release_date || tm.first_air_date || "").substring(0, 4);
             if (!title) return null;
             // Jalur cepat: tebak slug dari judul TMDB (pola situs: judul-tahun)
-            return tryStream(kind, slugify(title, year), seasonNum, episodeNum, title)
+            return tryStream(kind, slugify(title, year), seasonNum, episodeNum, title, state)
                 .then(function (stream) {
                     if (stream) return stream;
                     if (original && original !== title) {
-                        return tryStream(kind, slugify(original, year), seasonNum, episodeNum, title);
+                        return tryStream(kind, slugify(original, year), seasonNum, episodeNum, title, state);
                     }
                     return null;
                 })
                 .then(function (stream) {
-                    if (stream) return stream;
+                    if (stream || state.extractorSick) return stream;
                     // Fallback: cari slug lewat API pencarian
                     return searchSource(title, kind, year)
-                        .then(function (slug) { return tryStream(kind, slug, seasonNum, episodeNum, title); })
+                        .then(function (slug) { return tryStream(kind, slug, seasonNum, episodeNum, title, state); })
                         .then(function (s2) {
-                            if (s2) return s2;
+                            if (s2 || state.extractorSick) return s2;
                             if (original && original !== title) {
                                 return searchSource(original, kind, year)
-                                    .then(function (slug) { return tryStream(kind, slug, seasonNum, episodeNum, title); });
+                                    .then(function (slug) { return tryStream(kind, slug, seasonNum, episodeNum, title, state); });
                             }
                             return null;
                         });
